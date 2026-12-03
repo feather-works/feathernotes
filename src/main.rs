@@ -3,7 +3,7 @@
 //! e uma sessão que volta como estava (com o que não foi salvo) quando o app abre de novo.
 mod alfabeto;
 mod arquivo;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod bandeja;
 #[cfg(windows)]
 mod atalho_windows;
@@ -116,7 +116,7 @@ fn main() -> Result<(), Error> {
         #[cfg(target_os = "linux")]
         arquivo::tornar_padrao();
         let pedidos = porta.map(|(l, senha)| Task::run(instancia::pedidos(l, senha), Msg::Pedido));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let pedidos = pedidos.into_iter().chain([Task::run(bandeja::iniciar(), |a| match a {
             bandeja::Acao::Mostrar => Msg::MostrarPrincipal,
             bandeja::Acao::NovoPostIt => Msg::NovoPostIt,
@@ -130,7 +130,7 @@ fn main() -> Result<(), Error> {
         // Os post-its que estavam abertos voltam junto.
         let abrir: Vec<usize> = (0..n.postits.len()).filter(|&i| n.postits[i].aberto).collect();
         let abertos: Vec<Task<Msg>> = abrir.into_iter().map(|i| n.abrir_postit(i)).collect();
-        (n, Task::batch([Task::run(tique(Duration::from_secs(2)), |_| Msg::Medir)].into_iter().chain(abertos).chain(pedidos).chain(novo).chain(abrir_arquivos).chain(recortar(WindowId::MAIN))))
+        (n, Task::batch([Task::run(tique(Duration::from_secs(2)), |_| Msg::Medir), Task::run(tique(Duration::from_millis(500)), |_| Msg::Disco)].into_iter().chain(abertos).chain(pedidos).chain(novo).chain(abrir_arquivos).chain(recortar(WindowId::MAIN))))
     })
 }
 
@@ -165,13 +165,15 @@ struct Aba {
     modificado: Option<std::time::SystemTime>,
     /// O arquivo mudou no disco e a aba tem alterações: o rodapé oferece recarregar.
     mudou_fora: bool,
+    /// Quantos bytes do arquivo o texto da aba tem: o que passar disso é log crescendo.
+    tamanho: u64,
 }
 
 impl Aba {
     fn nova(id: u64, caminho: Option<PathBuf>) -> Self {
         let markdown = caminho.as_deref().is_some_and(eh_markdown);
         let json = caminho.as_deref().is_some_and(eh_json);
-        Aba { id, caminho, conteudo: None, salvo: Some(0), copiado: 0, cod: Cod::Utf8, cod_salva: None, quebra: Quebra::Lf, acentos_quebrados: false, converter: false, markdown, json, copia: false, modificado: None, mudou_fora: false }
+        Aba { id, caminho, conteudo: None, salvo: Some(0), copiado: 0, cod: Cod::Utf8, cod_salva: None, quebra: Quebra::Lf, acentos_quebrados: false, converter: false, markdown, json, copia: false, modificado: None, mudou_fora: false, tamanho: 0 }
     }
     fn nome(&self) -> String {
         self.caminho.as_ref().and_then(|p| p.file_name()).map_or(SEM_TITULO.into(), |n| n.to_string_lossy().into_owned())
@@ -215,11 +217,18 @@ impl PostIt {
 /// (fundo, barra) de cada cor; o texto é sempre escuro, como no papel.
 const CORES_POSTIT: [(&str, &str); 5] = [("#fff3a6", "#f7e47c"), ("#d4f5c9", "#b9eaa8"), ("#ffd6e0", "#ffbccd"), ("#d3e9ff", "#b5d9ff"), ("#e6dcff", "#d3c4ff")];
 const TINTA_POSTIT: &str = "#3b3522";
+/// O hexadecimal mostra só o começo: 4 MB já são 260 mil linhas.
+const MAIOR_HEX: usize = 4 << 20;
 
+#[derive(Default)]
 struct Busca {
     termo: String,
     troca: String,
     maiusculas: bool,
+    /// Só a palavra inteira: "id" não acha "width".
+    palavra: bool,
+    /// Ctrl+H: mostra a linha do "Substituir por".
+    trocar: bool,
 }
 
 struct Notas {
@@ -230,6 +239,8 @@ struct Notas {
     escuro: bool,
     menu: bool,
     busca: Option<Busca>,
+    /// Os bytes da aba (pelo id) em hexadecimal, só para ler; some ao trocar de tipo.
+    hex: Option<(u64, Content)>,
     /// Aba alterada esperando a resposta de "salvar antes de fechar?".
     confirmar: Option<u64>,
     /// Recado na barra de status (erro ao salvar, "não encontrado"…).
@@ -293,6 +304,8 @@ enum Msg {
     Detectar,
     ConsertarAcentos,
     Medir,
+    /// Meio segundo: o arquivo da aba mudou no disco (log ao vivo)?
+    Disco,
     Fonte_(Fonte),
     Propriedades,
     Atualizar,
@@ -331,10 +344,17 @@ enum Msg {
     Fonte(f32),
     Quebra,
     Tema(Tema),
-    Localizar,
+    /// `true` (Ctrl+H) abre com o "Substituir por".
+    Localizar(bool),
     Termo(String),
     Troca(String),
     Maiusculas,
+    Palavra,
+    /// Alt+↓ (`true`) ou Alt+↑: a linha do cursor (ou as da seleção) troca de lugar com a vizinha.
+    MoverLinha(bool),
+    DuplicarLinha,
+    /// Mostra (ou esconde) os bytes da aba em hexadecimal.
+    Hex(bool),
     Proximo,
     Substituir,
     SubstituirTudo,
@@ -441,7 +461,7 @@ impl Notas {
         }
         let escuro = escuro(prefs.tema);
         let atalho_windows = prefs.atalho;
-        let mut n = Notas { ativa: ativa.min(abas.len() - 1), abas, proximo_id: proximo_id + 1, prefs, escuro, menu: false, busca: None, confirmar: None, aviso: None, copia_agendada: false, largura: TAMANHO_JANELA.width, altura: TAMANHO_JANELA.height, menu_cod: None, menu_selecao: false, outras_cod: false, recursos: String::new(), cpu_antes: None, zoom: Default::default(), propriedades: false, estatisticas: Default::default(), erro_json: Default::default(), contagem_selecao: Default::default(), ir_para: None, foco: 0, ocultos: Default::default(), suspeitas: Default::default(), postits: Vec::new(), painel_postits: false, inicio_sistema: arquivo::inicia_com_sistema(), atalho_postit: if cfg!(windows) { atalho_windows } else { cfg!(target_os = "linux") && arquivo::tem_atalho_postit() }, fechadas: Vec::new() };
+        let mut n = Notas { ativa: ativa.min(abas.len() - 1), abas, proximo_id: proximo_id + 1, prefs, escuro, menu: false, busca: None, hex: None, confirmar: None, aviso: None, copia_agendada: false, largura: TAMANHO_JANELA.width, altura: TAMANHO_JANELA.height, menu_cod: None, menu_selecao: false, outras_cod: false, recursos: String::new(), cpu_antes: None, zoom: Default::default(), propriedades: false, estatisticas: Default::default(), erro_json: Default::default(), contagem_selecao: Default::default(), ir_para: None, foco: 0, ocultos: Default::default(), suspeitas: Default::default(), postits: Vec::new(), painel_postits: false, inicio_sistema: arquivo::inicia_com_sistema(), atalho_postit: if cfg!(windows) { atalho_windows } else { cfg!(target_os = "linux") && arquivo::tem_atalho_postit() }, fechadas: Vec::new() };
         n.postits = arquivo::ler_postits().into_iter().map(|(PostItSalvo { id, cor, aberto, fixo, posicao, excluido }, texto)| PostIt { id, conteudo: Content::with_text(&texto), cor: cor % CORES_POSTIT.len(), aberto: aberto && !excluido, fixo, posicao, excluido, confirmar: false, gravado: 0 }).collect();
         n.carregar(n.ativa);
         n
@@ -456,7 +476,7 @@ impl Notas {
         let aba = &mut self.abas[i];
         let copia = arquivo::recuperacao(aba.id);
         let original = aba.caminho.as_deref().map(ler_arquivo);
-        (aba.modificado, aba.mudou_fora) = (aba.caminho.as_deref().and_then(modificado_em), false);
+        (aba.modificado, aba.mudou_fora, aba.tamanho) = (aba.caminho.as_deref().and_then(modificado_em), false, aba.caminho.as_deref().map_or(0, tamanho_em));
         let (texto, salvo) = if let Ok(bytes) = std::fs::read(&copia) {
             // A cópia é sempre UTF-8; a codificação para salvar vem do arquivo original.
             aba.cod = match (aba.cod_salva, &original) {
@@ -542,6 +562,11 @@ impl Notas {
             }
         }
         palavras
+    }
+
+    /// O hexadecimal, se é o da aba ativa.
+    fn hex_ativo(&self) -> Option<&Content> {
+        self.hex.as_ref().filter(|(id, _)| *id == self.abas[self.ativa].id).map(|(_, h)| h)
     }
 
     fn conteudo(&self) -> &Content {
@@ -817,7 +842,7 @@ impl Notas {
         match arquivo::gravar(&caminho, &bytes) {
             Ok(()) => {
                 aba.salvo = Some(c.version());
-                (aba.modificado, aba.mudou_fora) = (modificado_em(&caminho), false);
+                (aba.modificado, aba.mudou_fora, aba.tamanho) = (modificado_em(&caminho), false, bytes.len() as u64);
                 if aba.caminho.as_ref() != Some(&caminho) {
                     aba.markdown = eh_markdown(&caminho);
                     aba.json = eh_json(&caminho);
@@ -889,7 +914,7 @@ impl Notas {
                 aba.conteudo = Some(Content::with_text(&texto));
                 aba.salvo = Some(0);
                 aba.converter = false;
-                (aba.modificado, aba.mudou_fora) = (modificado_em(&p), false);
+                (aba.modificado, aba.mudou_fora, aba.tamanho) = (modificado_em(&p), false, bytes.len() as u64);
                 self.esquecer_contagens();
                 self.aviso = ruim.then(|| format!("Alguns bytes não fazem sentido em {}: viraram �", cod.nome()));
             }
@@ -909,6 +934,23 @@ impl Notas {
         }
         if aba.alterada() {
             aba.mudou_fora = true;
+            return;
+        }
+        // Log crescendo: lê só o pedaço novo e põe no fim, sem perguntar e sem reler o arquivo todo.
+        if let Some(novo) = acrescimo(&p, aba.tamanho, aba.cod, c.line(c.line_count()).unwrap_or_default()) {
+            let (linha, coluna) = c.cursor();
+            let no_fim = linha == c.line_count();
+            c.set_cursor(usize::MAX, usize::MAX);
+            c.insert(&novo.replace("\r\n", "\n"));
+            if no_fim {
+                c.set_cursor(usize::MAX, usize::MAX);
+            } else {
+                c.set_cursor(linha, coluna);
+            }
+            aba.salvo = Some(c.version());
+            aba.tamanho += novo.len() as u64;
+            aba.modificado = agora;
+            self.esquecer_contagens();
             return;
         }
         let (linha, cod) = (c.cursor().0, aba.cod);
@@ -981,6 +1023,109 @@ fn ler_arquivo(p: &std::path::Path) -> std::io::Result<Vec<u8>> {
 /// A data de modificação do arquivo; `None` se não existe ou não deu para ler.
 fn modificado_em(p: &std::path::Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// Letra de palavra: o que não pode estar colado num achado de "palavra inteira".
+fn letra_de_palavra(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// A próxima ocorrência de `termo` em `linha` a partir do byte `desde` que é palavra inteira
+/// (sem letra, número ou _ colado dos lados). Devolve (início, fim) em bytes.
+fn achar_palavra(linha: &str, termo: &str, desde: usize, maiusculas: bool) -> Option<(usize, usize)> {
+    let igual = |a: char, b: char| if maiusculas { a == b } else { a == b || a.to_lowercase().eq(b.to_lowercase()) };
+    let n = termo.chars().count();
+    if n == 0 {
+        return None;
+    }
+    linha.char_indices().filter(|&(i, _)| i >= desde).find_map(|(i, _)| {
+        let mut resto = linha[i..].char_indices();
+        let casa = termo.chars().all(|t| resto.next().is_some_and(|(_, x)| igual(x, t)));
+        if !casa {
+            return None;
+        }
+        let fim = resto.next().map_or(linha.len(), |(k, _)| i + k);
+        let antes = linha[..i].chars().next_back().is_some_and(letra_de_palavra);
+        let depois = linha[fim..].chars().next().is_some_and(letra_de_palavra);
+        (!antes && !depois).then_some((i, fim))
+    })
+}
+
+/// A linha com cada palavra inteira `termo` trocada por `novo`, e quantas trocou.
+fn trocar_palavras(linha: &str, termo: &str, novo: &str, maiusculas: bool) -> (String, usize) {
+    let (mut saida, mut desde, mut n) = (String::new(), 0, 0);
+    while let Some((a, z)) = achar_palavra(linha, termo, desde, maiusculas) {
+        saida.push_str(&linha[desde..a]);
+        saida.push_str(novo);
+        desde = z;
+        n += 1;
+    }
+    saida.push_str(&linha[desde..]);
+    (saida, n)
+}
+
+/// A seleção é uma ocorrência de `termo` como palavra inteira (o "Substituir" troca ela).
+fn selecao_eh_palavra(c: &Content, termo: &str, maiusculas: bool) -> bool {
+    let Some(sel) = c.selection() else { return false };
+    let (linha, fim) = c.cursor();
+    let Some(texto) = c.line(linha) else { return false };
+    let n = sel.chars().count();
+    // O cursor fica no fim da seleção que o "Próximo" fez; a coluna conta letras, a partir de 1.
+    let Some(ini) = (fim - 1).checked_sub(n) else { return false };
+    let byte = texto.char_indices().nth(ini).map_or(texto.len(), |(b, _)| b);
+    achar_palavra(&texto, termo, byte, maiusculas).is_some_and(|(a, z)| a == byte && texto[a..z] == sel)
+}
+
+/// Seleciona a próxima palavra inteira `termo` depois do cursor (volta ao começo no fim).
+fn achar_palavra_proxima(c: &Content, termo: &str, maiusculas: bool) -> bool {
+    let mut primeira = None;
+    while c.find_next(termo, maiusculas) {
+        if selecao_eh_palavra(c, termo, maiusculas) {
+            return true;
+        }
+        // Deu a volta no texto sem achar nenhuma inteira.
+        let aqui = c.cursor();
+        match primeira {
+            None => primeira = Some(aqui),
+            Some(p) if p == aqui => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// O texto que entrou no fim do arquivo desde `lido` bytes, se ele só cresceu (log). `None` se
+/// encolheu, foi reescrito (o fim antigo não bate com `ultima`, a última linha da aba) ou não é UTF-8:
+/// aí relê tudo. Uma letra cortada no meio pelo outro programa fica para a próxima vez.
+fn acrescimo(p: &std::path::Path, lido: u64, cod: Cod, ultima: String) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    if !matches!(cod, Cod::Utf8 | Cod::Utf8Bom) || lido == 0 {
+        return None;
+    }
+    let total = tamanho_em(p);
+    if total <= lido || total - lido > MAIOR_ARQUIVO {
+        return None;
+    }
+    // Confere o fim antigo: a última linha, ou a quebra se ela está vazia.
+    let fim_antigo = if ultima.is_empty() { b"\n".to_vec() } else { ultima.into_bytes() };
+    let k = (fim_antigo.len() as u64).min(lido);
+    let mut f = std::fs::File::open(p).ok()?;
+    f.seek(SeekFrom::Start(lido - k)).ok()?;
+    let mut bytes = Vec::new();
+    f.take(total - lido + k).read_to_end(&mut bytes).ok()?;
+    if !fim_antigo.ends_with(&bytes[..k as usize]) {
+        return None;
+    }
+    let novo = &bytes[k as usize..];
+    match std::str::from_utf8(novo) {
+        Ok(t) => Some(t.to_owned()),
+        Err(e) if e.error_len().is_none() => Some(std::str::from_utf8(&novo[..e.valid_up_to()]).ok()?.to_owned()),
+        Err(_) => None,
+    }
+}
+
+fn tamanho_em(p: &std::path::Path) -> u64 {
+    std::fs::metadata(p).map_or(0, |m| m.len())
 }
 
 fn eh_markdown(p: &std::path::Path) -> bool {
@@ -1389,13 +1534,18 @@ impl Notas {
             }
             st
         });
+        let ab = button(text("ab").size(12).font(Font::SEMIBOLD)).on_press(Msg::Palavra).width(34.0).padding([6u16, 0]).style(move |t, s| {
+            let mut st = plano(c, false)(t, s);
+            if b.palavra {
+                st.background = Some(c.acento.alpha(0.18).into());
+            }
+            st
+        });
         let fechar = button(container(traco(ICONE_X, 13.0, c.mudo)).center()).on_press(Msg::Esc).width(28.0).height(28.0).padding(0.0).style(plano(c, false));
         let painel = container(
-            column![
-                row![campo(c, "Localizar", &b.termo, Msg::Termo, Some(self.foco)), tooltip(aa, "Diferenciar maiúsculas", TooltipPosition::Bottom), botao("Próximo", Msg::Proximo), fechar].spacing(6).align(Align::Center),
-                row![campo(c, "Substituir por", &b.troca, Msg::Troca, None), botao("Substituir", Msg::Substituir), botao("Tudo", Msg::SubstituirTudo), Space::new(28.0, 0.0)].spacing(6).align(Align::Center),
-            ]
-            .spacing(6),
+            column![row![campo(c, "Localizar", &b.termo, Msg::Termo, Some(self.foco)), tooltip(aa, "Diferenciar maiúsculas", TooltipPosition::Bottom), tooltip(ab, "Palavra inteira", TooltipPosition::Bottom), botao("Próximo", Msg::Proximo), fechar].spacing(6).align(Align::Center)]
+                .push_maybe(b.trocar.then(|| row![campo(c, "Substituir por", &b.troca, Msg::Troca, None), botao("Substituir", Msg::Substituir), botao("Tudo", Msg::SubstituirTudo), Space::new(28.0, 0.0)].spacing(6).align(Align::Center)))
+                .spacing(6),
         )
         .padding(8.0)
         .width(440.0)
@@ -1535,6 +1685,7 @@ impl Notas {
             .push(clicavel(aba.cod.nome().into(), Msg::MenuCod(Some(false))))
             .push(clicavel(aba.quebra.nome().into(), Msg::Propriedades))
             .push(match (aba.markdown, aba.json) {
+                _ if self.hex_ativo().is_some() => clicavel("Hex".into(), Msg::Hex(false)),
                 (_, true) => clicavel("JSON".into(), Msg::Json(false)),
                 (true, _) => clicavel("Markdown".into(), Msg::Json(true)),
                 _ => clicavel("Texto Simples".into(), Msg::Markdown(true)),
@@ -1621,8 +1772,10 @@ impl Notas {
                 item("Salvar como…", "Shift+Ctrl+S", Some(Msg::SalvarComo)),
                 item("Descartar alterações", "", descartar),
                 separador(),
-                item("Localizar/substituir…", "Ctrl+F", Some(Msg::Localizar)),
+                item("Localizar…", "Ctrl+F", Some(Msg::Localizar(false))),
+                item("Substituir…", "Ctrl+H", Some(Msg::Localizar(true))),
                 item("Ir para a linha…", "Ctrl+G", Some(Msg::IrPara)),
+                item(if self.hex_ativo().is_some() { "Voltar ao texto" } else { "Ver os bytes (hex)" }, "", Some(Msg::Hex(self.hex_ativo().is_none()))),
                 item("Propriedades do arquivo", "Alt+Enter", Some(Msg::Propriedades)),
                 item("Tela cheia", "F11", Some(Msg::TelaCheia)),
                 item("Procurar atualizações", concat!("versão ", env!("CARGO_PKG_VERSION")), Some(Msg::Atualizar)),
@@ -1730,6 +1883,7 @@ impl Notas {
                 pilula(c, "Texto simples", !aba.markdown && !aba.json, Msg::Markdown(false)),
                 pilula(c, "Markdown", aba.markdown, Msg::Markdown(true)),
                 pilula(c, "JSON", aba.json, Msg::Json(true)),
+                pilula(c, "Hex", self.hex_ativo().is_some(), Msg::Hex(true)),
             ]
             .spacing(4)
             .align(Align::Center)
@@ -1906,16 +2060,30 @@ impl App for Notas {
                 };
                 self.cpu_antes = agora;
                 self.recursos = format!("RAM {} MB{cpu}", consumo::rss_kb().unwrap_or(0).div_ceil(1024));
-                self.conferir_disco();
             }
+            Msg::Disco => self.conferir_disco(),
             Msg::Fonte_(f) => self.mudar_prefs(|p| p.fonte = f),
+            Msg::Hex(ligar) => {
+                self.hex = ligar.then(|| {
+                    let aba = &self.abas[self.ativa];
+                    // Os bytes do disco se a aba é igual a ele; senão, o texto como seria salvo.
+                    let bytes = match &aba.caminho {
+                        Some(p) if !aba.alterada() => ler_arquivo(p).ok(),
+                        _ => None,
+                    }
+                    .unwrap_or_else(|| aba.cod.gravar(&self.conteudo().text()).unwrap_or_else(|_| self.conteudo().text().into_bytes()));
+                    (aba.id, Content::with_text(&transformar::hex_dump(&bytes, MAIOR_HEX)))
+                });
+            }
             Msg::Markdown(m) => {
+                self.hex = None;
                 let aba = &mut self.abas[self.ativa];
                 aba.markdown = m;
                 aba.json = false;
                 self.guardar_sessao();
             }
             Msg::Json(j) => {
+                self.hex = None;
                 let aba = &mut self.abas[self.ativa];
                 aba.json = j;
                 aba.markdown &= !j;
@@ -2129,10 +2297,14 @@ impl App for Notas {
                 // Só aqui: no automático, perguntar ao sistema custa um processo (gsettings), e o zoom com Ctrl+roda passa por `mudar_prefs` a cada passo.
                 self.escuro = escuro(t);
             }
-            Msg::Localizar => {
+            Msg::Localizar(trocar) => {
                 self.menu = false;
-                if self.busca.is_none() {
-                    self.busca = Some(Busca { termo: String::new(), troca: String::new(), maiusculas: false });
+                // A palavra selecionada já vem no campo, como nos outros editores.
+                let sel = self.conteudo().selection().filter(|s| !s.contains('\n') && s.len() < 200);
+                let b = self.busca.get_or_insert_with(Busca::default);
+                b.trocar = trocar;
+                if let Some(s) = sel {
+                    b.termo = s;
                 }
                 self.ir_para = None;
                 self.foco += 1;
@@ -2152,6 +2324,20 @@ impl App for Notas {
                     b.maiusculas = !b.maiusculas;
                 }
             }
+            Msg::MoverLinha(desce) => {
+                if self.conteudo().move_lines(desce) {
+                    return self.mudou();
+                }
+            }
+            Msg::DuplicarLinha => {
+                self.conteudo().duplicate_lines();
+                return self.mudou();
+            }
+            Msg::Palavra => {
+                if let Some(b) = &mut self.busca {
+                    b.palavra = !b.palavra;
+                }
+            }
             Msg::Proximo | Msg::Substituir | Msg::SubstituirTudo => {
                 let Some(b) = &self.busca else { return Task::none() };
                 if b.termo.is_empty() {
@@ -2160,6 +2346,32 @@ impl App for Notas {
                 let c = self.conteudo();
                 let antes = c.version();
                 let aviso = match msg {
+                    _ if b.palavra => {
+                        let n = match msg {
+                            Msg::SubstituirTudo => {
+                                let n = std::cell::Cell::new(0);
+                                c.map_lines(|l| {
+                                    let (novo, k) = trocar_palavras(l, &b.termo, &b.troca, b.maiusculas);
+                                    n.set(n.get() + k);
+                                    novo
+                                });
+                                n.get()
+                            }
+                            Msg::Substituir => {
+                                if selecao_eh_palavra(c, &b.termo, b.maiusculas) {
+                                    c.insert(&b.troca);
+                                }
+                                usize::from(achar_palavra_proxima(c, &b.termo, b.maiusculas))
+                            }
+                            _ => usize::from(achar_palavra_proxima(c, &b.termo, b.maiusculas)),
+                        };
+                        match (msg, n) {
+                            (_, 0) => Some("Não encontrado".into()),
+                            (Msg::SubstituirTudo, 1) => Some("1 substituição".into()),
+                            (Msg::SubstituirTudo, n) => Some(format!("{n} substituições")),
+                            _ => None,
+                        }
+                    }
                     Msg::SubstituirTudo => Some(match c.replace_all(&b.termo, &b.troca, b.maiusculas) {
                         0 => "Não encontrado".into(),
                         1 => "1 substituição".into(),
@@ -2405,7 +2617,8 @@ impl App for Notas {
                 d @ ("1" | "2" | "3" | "4" | "5" | "6") => Some(Msg::Formatar(Formato::Titulo(d.parse().expect("dígito")))),
                 "s" => Some(Msg::Salvar),
                 "w" => Some(Msg::FecharAba(self.abas[self.ativa].id)),
-                "f" | "h" => Some(Msg::Localizar),
+                "f" => Some(Msg::Localizar(false)),
+                "h" => Some(Msg::Localizar(true)),
                 "g" | "l" => Some(Msg::IrPara),
                 "=" | "+" => Some(Msg::Fonte(1.0)),
                 "-" => Some(Msg::Fonte(-1.0)),
@@ -2429,6 +2642,13 @@ impl App for Notas {
             .line_numbers(!self.compacta())
             .padding(Padding { top: 14.0, right: 16.0, bottom: 8.0, left: 22.0 })
             .on_change(Msg::Mudou)
+            // Alt+↑/↓ move a linha; Ctrl+Shift+D ou Shift+Alt+↓ duplica (como no VS Code).
+            .on_key(|k, m| match k {
+                Key::Named(NamedKey::ArrowDown) if m.alt_key() && m.shift_key() => Some(Msg::DuplicarLinha),
+                Key::Named(s @ (NamedKey::ArrowUp | NamedKey::ArrowDown)) if m.alt_key() && !m.control_key() => Some(Msg::MoverLinha(*s == NamedKey::ArrowDown)),
+                Key::Character(d) if m.control_key() && m.shift_key() && d.eq_ignore_ascii_case("d") => Some(Msg::DuplicarLinha),
+                _ => None,
+            })
             .autofocus(self.foco)
             .invisibles(self.prefs.invisiveis)
             .warnings(avisos(self.suspeitas()))
@@ -2445,6 +2665,17 @@ impl App for Notas {
             })).collect())
         } else {
             editor
+        };
+        let editor: Element<'_, Msg> = match self.hex_ativo() {
+            Some(h) => text_editor(h)
+                .size(self.prefs.tamanho)
+                .font(Font::MONO)
+                .wrap(false)
+                .read_only(true)
+                .padding(Padding { top: 14.0, right: 16.0, bottom: 8.0, left: 22.0 })
+                .style(move |_, _| Style::default().background(c.papel).text_color(c.texto))
+                .into(),
+            None => editor.into(),
         };
         let topo = container(self.barra(c)).width(Length::FILL).style(move |_| Style::default().background(c.barra).backdrop_blur(20.0));
         let linha = || container(Space::new(Length::FILL, 1.0)).style(caixa(c.borda, Border::default()));
@@ -2483,6 +2714,32 @@ impl App for Notas {
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn palavra_inteira() {
+        assert_eq!(achar_palavra("width id hidden", "id", 0, false), Some((6, 8)));
+        assert_eq!(achar_palavra("width_id", "id", 0, false), None);
+        assert_eq!(achar_palavra("Café café", "CAFÉ", 1, false), Some((6, 11)));
+        assert_eq!(achar_palavra("Café", "café", 0, true), None);
+        assert_eq!(trocar_palavras("id, idade, (id)", "id", "x", false), ("x, idade, (x)".into(), 2));
+    }
+
+    #[test]
+    fn log_crescendo() {
+        let pasta = std::env::temp_dir().join(format!("feathernotes-log-{}", std::process::id()));
+        std::fs::create_dir_all(&pasta).unwrap();
+        let arq = pasta.join("a.log");
+        std::fs::write(&arq, "um\ndois").unwrap();
+        // Só cresceu: vem o pedaço novo; a letra cortada no meio (é = 2 bytes) fica para depois.
+        std::fs::write(&arq, b"um\ndois\ntr\xc3").unwrap();
+        assert_eq!(acrescimo(&arq, 7, Cod::Utf8, "dois".into()).as_deref(), Some("\ntr"));
+        // Reescrito com outro começo: relê tudo.
+        std::fs::write(&arq, "xx\nzzzz\ntrês").unwrap();
+        assert_eq!(acrescimo(&arq, 7, Cod::Utf8, "dois".into()), None);
+        // Encolheu, ou outra codificação: relê tudo.
+        assert_eq!(acrescimo(&arq, 100, Cod::Utf8, "dois".into()), None);
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
 
     #[test]
     fn prefixos_trocam_e_desligam() {
@@ -2613,6 +2870,11 @@ mod testes {
         mudar_fora("de fora", 10);
         n.conferir_disco();
         assert_eq!(n.conteudo().text(), "de fora");
+        // Log crescendo: entra só o fim, sem aviso e sem a aba ficar alterada.
+        mudar_fora("de fora\nmais", 15);
+        n.conferir_disco();
+        assert_eq!(n.conteudo().text(), "de fora\nmais");
+        assert!(!n.abas[n.ativa].alterada() && n.abas[n.ativa].tamanho == 12);
         // Com alterações aqui: só marca; o primeiro Salvar avisa, o segundo grava por cima.
         n.conteudo().insert("meu ");
         mudar_fora("de fora 2", 20);
@@ -2730,7 +2992,7 @@ mod testes {
             let mut n = Notas::novo();
             n.escuro = escuro;
             n.menu = true;
-            n.busca = Some(Busca { termo: "a".into(), troca: String::new(), maiusculas: true });
+            n.busca = Some(Busca { termo: "a".into(), troca: String::new(), maiusculas: true, ..Default::default() });
             n.prefs.invisiveis = true;
             // Texto fixo: o teste não depende da sessão de quem roda.
             n.abas[n.ativa].markdown = true;
@@ -2820,7 +3082,7 @@ mod testes {
 
         let mut n = preparar(false);
         n.ativa = 1;
-        n.busca = Some(Busca { termo: "café".into(), troca: "chá".into(), maiusculas: false });
+        n.busca = Some(Busca { termo: "café".into(), troca: "chá".into(), maiusculas: false, trocar: true, ..Default::default() });
         foto(&n, "3-localizar.png");
 
         let mut n = preparar(false);
@@ -2870,11 +3132,11 @@ mod testes {
             t("tecla + view()", &mut || { n.conteudo().insert("x"); let _ = n.update(Msg::Mudou); let _ = n.view(); });
             t("ir para o fim (Ctrl+End) + quadro", &mut || { n.conteudo().go_to_line(linhas); capture(&n.view(), tam, 1.0, &n.theme(), &mut r, None); });
             n.conteudo().go_to_line(1);
-            n.busca = Some(Busca { termo: "servico[".to_string() + &(linhas - 5).to_string(), troca: String::new(), maiusculas: false });
+            n.busca = Some(Busca { termo: "servico[".to_string() + &(linhas - 5).to_string(), troca: String::new(), maiusculas: false, trocar: true, ..Default::default() });
             t("buscar perto do fim", &mut || { let _ = n.update(Msg::Proximo); });
-            n.busca = Some(Busca { termo: "naoexiste".into(), troca: String::new(), maiusculas: false });
+            n.busca = Some(Busca { termo: "naoexiste".into(), troca: String::new(), maiusculas: false, trocar: true, ..Default::default() });
             t("buscar sem achar", &mut || { let _ = n.update(Msg::Proximo); });
-            n.busca = Some(Busca { termo: "joao".into(), troca: "maria".into(), maiusculas: false });
+            n.busca = Some(Busca { termo: "joao".into(), troca: "maria".into(), maiusculas: false, trocar: true, ..Default::default() });
             t("substituir tudo", &mut || { let _ = n.update(Msg::SubstituirTudo); });
             n.busca = None;
             t("cópia de recuperação", &mut || { let _ = n.update(Msg::Copiar); });

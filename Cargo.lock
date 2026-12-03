@@ -1236,7 +1236,7 @@ dependencies = [
 
 [[package]]
 name = "feathernotes"
-version = "0.1.17"
+version = "0.2.0"
 dependencies = [
  "chardetng",
  "dirs 6.0.0",
@@ -2586,9 +2586,9 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pelicano"
-version = "0.1.34"
+version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f18d999e05c8fe33aa1b5cab966d5e0637b0e254b33803880617140c1c9a02c7"
+checksum = "b226849f010c73f5f18e9b33b76718fb8d2e322ec7a0771c48fe075a7cf6fe80"
 dependencies = [
  "accesskit",
  "accesskit_winit",

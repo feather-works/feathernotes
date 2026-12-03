@@ -241,3 +241,38 @@ mod testes {
         assert_eq!(aplicar("SÃO PAULO, d'água e bem-vindo", Jeito::Iniciais, false).unwrap(), "São Paulo, D'água E Bem-vindo");
     }
 }
+
+/// Os bytes como no `xxd`: endereço, 16 bytes em hexadecimal e as letras ASCII (o resto vira ".").
+/// Passou de `limite` bytes, para e avisa na última linha.
+pub fn hex_dump(bytes: &[u8], limite: usize) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(bytes.len().min(limite) * 5);
+    for (k, linha) in bytes[..bytes.len().min(limite)].chunks(16).enumerate() {
+        let _ = write!(s, "{:08x}  ", k * 16);
+        for i in 0..16 {
+            match linha.get(i) {
+                Some(b) => { let _ = write!(s, "{b:02x} "); }
+                None => s.push_str("   "),
+            }
+            if i == 7 {
+                s.push(' ');
+            }
+        }
+        s.push(' ');
+        s.extend(linha.iter().map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' }));
+        s.push('\n');
+    }
+    if bytes.len() > limite {
+        let _ = writeln!(s, "… mostrando os primeiros {} MB de {} MB", limite >> 20, bytes.len() >> 20);
+    }
+    s
+}
+
+#[cfg(test)]
+mod testes_hex {
+    #[test]
+    fn hex_dump_como_o_xxd() {
+        assert_eq!(super::hex_dump("Olá\n".as_bytes(), 100), "00000000  4f 6c c3 a1 0a                                    Ol...\n");
+        assert!(super::hex_dump(&[0; 40], 16).ends_with("… mostrando os primeiros 0 MB de 0 MB\n"));
+    }
+}
