@@ -1490,8 +1490,12 @@ impl Notas {
 
     fn abas(&self, c: Cores) -> Element<'_, Msg> {
         let mut linha = row![].spacing(4).align(Align::End);
-        let largura = ((self.espaco_abas() - 40.0) / self.abas.len() as f32 - 4.0).clamp(56.0, 190.0);
-        for (i, aba) in self.abas.iter().enumerate() {
+        // Só as abas que cabem (56 + 4 cada, o "+" ocupa 40), com a ativa à vista: aba cortada ainda pega
+        // clique e roubava o de minimizar e fechar. As outras seguem no Ctrl+Tab.
+        let cabem = (((self.espaco_abas() - 40.0) / 60.0) as usize).max(1);
+        let inicio = (self.ativa + 1).saturating_sub(cabem);
+        let largura = ((self.espaco_abas() - 40.0) / self.abas.len().min(cabem) as f32 - 4.0).clamp(56.0, 190.0);
+        for (i, aba) in self.abas.iter().enumerate().skip(inicio).take(cabem) {
             let ativa = i == self.ativa;
             // Alterada: um ponto no lugar do ×, como nos editores de código.
             let fechar: Element<'_, Msg> = if aba.alterada() { text("●").size(10).color(c.mudo).into() } else { traco(ICONE_X, 13.0, c.mudo).into() };
@@ -1618,9 +1622,11 @@ impl Notas {
         let erro = lembrar(&self.erro_json, self.chave(), || json::validar(&self.conteudo().text()).err());
         let b = |rotulo: &'static str, m: Msg, dica: &'static str| tooltip(button(text(rotulo).size(13).color(c.texto)).on_press(m).padding([5u16, 10]).style(plano(c, false)), dica, TooltipPosition::Bottom);
         let estado: Element<'_, Msg> = match erro {
-            None => text("JSON válido").size(12).color(Color::rgb8(0x2e, 0xa0, 0x43)).into(),
-            Some(e) => button(text(format!("Linha {}, coluna {}: {}", e.linha, e.coluna, e.motivo)).size(12).color(Color::rgb8(0xe8, 0x71, 0x0a)))
+            None => text("JSON válido").size(12).color(Color::rgb8(0x2e, 0xa0, 0x43)).width(Length::FILL).align_x(Align::End).into(),
+            // Encolhe com "…" em vez de passar da janela.
+            Some(e) => button(text(format!("Linha {}, coluna {}: {}", e.linha, e.coluna, e.motivo)).size(12).color(Color::rgb8(0xe8, 0x71, 0x0a)).ellipsis().width(Length::FILL).align_x(Align::End))
                 .on_press(Msg::IrALinha(e.linha))
+                .width(Length::FILL)
                 .padding([3u16, 8])
                 .style(plano(c, false))
                 .into(),
@@ -1629,7 +1635,6 @@ impl Notas {
             b("Formatar", Msg::ArrumarJson(false, false), "Recuo de 2 espaços, um item por linha"),
             b("Compactar", Msg::ArrumarJson(true, false), "Tudo numa linha, sem espaços"),
             b("Ordenar chaves", Msg::ArrumarJson(false, true), "Formata e põe as chaves de cada objeto em ordem alfabética"),
-            horizontal_space(),
             estado,
         ]
         .spacing(2)
@@ -1675,8 +1680,11 @@ impl Notas {
             .push_maybe(sob_cursor)
             .push_maybe(aviso_ocultos)
             .push_maybe(aviso_suspeitas)
-            .push(horizontal_space())
-            .push_maybe(self.aviso.as_ref().map(|a| item(a.clone())))
+            // Aviso longo encolhe com "…" (inteiro no tooltip): sem isso empurrava a codificação e o tipo para fora da janela.
+            .push(match &self.aviso {
+                Some(a) => tooltip(text(a.as_str()).size(12).color(c.mudo).ellipsis().width(Length::FILL).align_x(Align::End), a.as_str(), TooltipPosition::Top).into(),
+                None => Element::from(horizontal_space()),
+            })
             .push_maybe(aba.mudou_fora.then(|| {
                 let b = button(text("Mudou no disco · Recarregar").size(12).color(Color::rgb8(0xe8, 0x71, 0x0a))).on_press(Msg::Descartar).padding([3u16, 8]).style(plano(c, false));
                 tooltip(b, "Troca o texto da aba pelo do disco (o que você mudou aqui se perde)", TooltipPosition::Top)
