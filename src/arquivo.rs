@@ -19,7 +19,13 @@ pub fn gravar(p: &Path, bytes: &[u8]) -> io::Result<()> {
         io::Write::write_all(&mut f, bytes)?;
         // Para o disco antes de trocar: sem isso, no XFS a queda pode deixar o arquivo vazio.
         f.sync_all()?;
-        std::fs::rename(&tmp, p)
+        std::fs::rename(&tmp, p)?;
+        // A troca de nome também vai para o disco: sem isso a queda pode voltar ao arquivo antigo.
+        #[cfg(unix)]
+        if let Some(pasta) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            let _ = std::fs::File::open(pasta).and_then(|d| d.sync_all());
+        }
+        Ok(())
     };
     // Disco cheio ou troca recusada: o temporário pela metade não fica para trás.
     trocar().inspect_err(|_| {

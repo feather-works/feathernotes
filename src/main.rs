@@ -2175,6 +2175,8 @@ impl App for Notas {
                     if let Some(Err(f)) = aba.conteudo.as_ref().map(|c| cod.gravar(&c.text())) {
                         self.aviso = Some(format!("{} caractere(s) não cabem em {}: o arquivo não salva assim", f.len(), cod.nome()));
                     }
+                    // A escolha vai já para a sessão: se o app cair antes, ela não some.
+                    self.guardar_sessao();
                 }
             }
             Msg::QuebraLinha(q) => {
@@ -2183,6 +2185,7 @@ impl App for Notas {
                     aba.quebra = q;
                     aba.converter = true;
                     aba.salvo = None;
+                    self.guardar_sessao();
                 }
             }
             Msg::AbrirLink(url) => {
@@ -2872,6 +2875,11 @@ mod testes {
         assert_eq!(std::fs::read(&arq).unwrap(), b"a\nb");
         n.abas[n.ativa].cod = Cod::Utf8;
         let _ = n.update(Msg::QuebraLinha(Quebra::Crlf));
+        // Escolheu e o app caiu sem salvar: a próxima vez volta com CRLF e a aba ainda alterada.
+        let mut volta = Notas::novo();
+        let i = volta.abas.iter().position(|a| a.id == id).unwrap();
+        volta.carregar(i);
+        assert_eq!((volta.abas[i].quebra, volta.abas[i].converter, volta.abas[i].alterada()), (Quebra::Crlf, true, true));
         assert!(n.salvar(id, arq.clone()));
         assert_eq!(std::fs::read(&arq).unwrap(), "a\r\n€".as_bytes());
         assert!(!n.abas[n.ativa].alterada());

@@ -31,7 +31,9 @@ Estado: ✅ corrigido · ⏳ pendente
    - Quem escolhe "Converter para Windows-1252" e fecha sem salvar volta com a codificação
      detectada: ao salvar, o arquivo sai na codificação errada sem aviso.
    - Conserto: a sessão guarda a codificação de cada aba (uma linha `cod`, como a `md`).
-   - Ainda falta: a quebra de linha escolhida (LF/CRLF) também some do mesmo jeito.
+   - A quebra de linha escolhida (LF/CRLF/CR) também volta (linha `quebra`). Desde 15/12/2026 a escolha
+     da codificação ou da quebra grava a sessão na hora: antes, se o app caísse antes da próxima
+     gravação, ela sumia (teste em `salvar_e_carregar_arquivos`).
 
 4. ✅ **O painel de propriedades mostra números velhos** (`src/main.rs`)
    - As contagens ficam guardadas pela chave (aba, versão do texto), e todo texto novo começa
@@ -49,7 +51,8 @@ Estado: ✅ corrigido · ⏳ pendente
 6. ✅ **Gravar não garante o arquivo depois de uma queda de energia** (`src/arquivo.rs`, `gravar`)
    - Grava num temporário e troca, mas sem mandar os dados para o disco antes. No XFS (e no ext4
      com algumas opções) a queda pode deixar o arquivo vazio.
-   - Conserto: `sync_all` antes do `rename`.
+   - Conserto: `sync_all` antes do `rename`. Desde 15/12/2026, no Linux, também o `sync_all` da pasta
+     depois do `rename`: sem ele a queda podia voltar ao arquivo antigo.
 
 7. ✅ **Uma entrada velha fica no menu depois de desinstalar o .deb** (`src/main.rs`)
    - O app escreve um `.desktop` em `~/.local/share/applications` toda vez que abre. Com o .deb,
