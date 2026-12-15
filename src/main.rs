@@ -739,6 +739,9 @@ impl Notas {
             tooltip(botao(ICONE_MAIS, Msg::NovoPostIt), "Novo post-it", TooltipPosition::Bottom),
             cor,
             mouse_area(Space::new(Length::FILL, 26.0)).on_press(Msg::PostItArrastar(id)),
+        ]
+        // O Wayland não deixa o app pôr a janela no fundo: o alfinete não faria nada.
+        .push_maybe((!wayland()).then(|| {
             tooltip(
                 button(container(traco(ICONE_ALFINETE, 14.0, if p.fixo { tinta } else { tinta.alpha(0.45) })).center()).on_press(Msg::PostItFixar(id)).width(28.0).height(26.0).padding(0.0).style(move |t, s| {
                     let mut st = sobre(t, s);
@@ -748,10 +751,10 @@ impl Notas {
                     st
                 }),
                 if p.fixo { "Soltar do fundo da tela" } else { "Prender no fundo da tela" },
-                TooltipPosition::Bottom
-            ),
-            tooltip(botao(ICONE_X, Msg::PostItFechar(id)), "Fechar", TooltipPosition::Bottom),
-        ]
+                TooltipPosition::Bottom,
+            )
+        }))
+        .push(tooltip(botao(ICONE_X, Msg::PostItFechar(id)), "Fechar", TooltipPosition::Bottom))
         .spacing(2)
         .align(Align::Center)
         .padding([3u16, 4]);
@@ -1126,6 +1129,11 @@ fn acrescimo(p: &std::path::Path, lido: u64, cod: Cod, ultima: String) -> Option
 
 fn tamanho_em(p: &std::path::Path) -> u64 {
     std::fs::metadata(p).map_or(0, |m| m.len())
+}
+
+/// Sessão Wayland no Linux (o winit escolhe o Wayland quando ele existe).
+fn wayland() -> bool {
+    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
 fn eh_markdown(p: &std::path::Path) -> bool {

@@ -109,8 +109,8 @@ Estado: ✅ corrigido · ⏳ pendente
   `device.poll` depois de mostrar o quadro.
 - Correção de uma sugestão anterior: o blur (`backdrop_blur`) do pelicano roda na CPU e não tem
   nada a ver com a memória de vídeo.
-- ⏳ Sem o X11, o alfinete do post-it (`WindowLevel::AlwaysOnBottom`) não faz nada no Wayland: o
-  botão continua à mostra. Esconder no Linux ou tirar a promessa do README.
+- ✅ Sem o X11, o alfinete do post-it (`WindowLevel::AlwaysOnBottom`) não faz nada no Wayland:
+  o botão some quando há `WAYLAND_DISPLAY` (`wayland()`), e o README avisa.
 
 ## Não verificado
 
@@ -181,4 +181,4 @@ Não verificado: o snap (o atalho do GNOME e o "abrir ao iniciar" dentro do conf
    cada quadro percorria o texto inteiro. Agora fica guardada pela (aba, versão, tamanho, cursor).
 2. ⏳ **O rodapé copia a seleção a cada quadro** (`Content::selection`, já era assim): com Ctrl+A num
    arquivo enorme ainda custa uma cópia por quadro. Precisa de um `selection_len`/intervalo no pelicano.
-3. ⏳ Os testes deixam uma pasta por thread em `/tmp` (`feathernotes-teste-<pid>-<thread>`), pequenas.
+3. ✅ Os testes deixavam uma pasta por thread em `/tmp` (`feathernotes-teste-<pid>-<thread>`): agora ela é apagada quando a thread termina.

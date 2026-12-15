@@ -27,11 +27,25 @@ pub fn gravar(p: &Path, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
+#[cfg_attr(test, allow(unreachable_code))]
 fn pasta_dados() -> PathBuf {
     // Os testes nunca mexem na sessão e nos post-its de quem roda, nem nos de outro teste rodando junto.
-    if cfg!(test) {
-        let teste = format!("{:?}", std::thread::current().id()).replace(|c: char| !c.is_ascii_alphanumeric(), "");
-        return std::env::temp_dir().join(format!("feathernotes-teste-{}-{teste}", std::process::id()));
+    #[cfg(test)]
+    {
+        /// Apaga a pasta do teste quando a thread dele termina.
+        struct Pasta(PathBuf);
+        impl Drop for Pasta {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        thread_local! {
+            static PASTA: Pasta = Pasta({
+                let teste = format!("{:?}", std::thread::current().id()).replace(|c: char| !c.is_ascii_alphanumeric(), "");
+                std::env::temp_dir().join(format!("feathernotes-teste-{}-{teste}", std::process::id()))
+            });
+        }
+        return PASTA.with(|p| p.0.clone());
     }
     dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("feathernotes")
 }
