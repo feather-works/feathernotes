@@ -14,6 +14,7 @@ mod consumo;
 mod hora;
 mod instancia;
 mod json;
+mod opiniao;
 mod transformar;
 
 use arquivo::{AbaSalva, Fonte, PostItSalvo, Preferencias, Tema};
@@ -125,6 +126,10 @@ fn main() -> Result<(), Error> {
         })]);
         #[cfg(windows)]
         let pedidos = pedidos.into_iter().chain(n.atalho_postit.then(|| n.update(Msg::AtalhoPostIt(true))));
+        // Só conta a abertura limpa (sem arquivo, segundo plano ou a configuração inicial): a pergunta não cobre nada nem perde a vez.
+        if arquivos.is_empty() && !postit && !fundo && n.prefs.configurado {
+            n.contar_abertura();
+        }
         let novo = postit.then(|| Task::done(Msg::NovoPostIt));
         let abrir_arquivos = (!arquivos.is_empty()).then(|| Task::done(Msg::Abertos(arquivos)));
         // Os post-its que estavam abertos voltam junto.
@@ -243,6 +248,8 @@ struct Notas {
     hex: Option<(u64, Content)>,
     /// Aba alterada esperando a resposta de "salvar antes de fechar?".
     confirmar: Option<u64>,
+    /// A janela "Como está sendo usar" aberta.
+    opiniao: Option<opiniao::Opiniao>,
     /// Recado na barra de status (erro ao salvar, "não encontrado"…).
     aviso: Option<String>,
     /// Já há uma cópia de recuperação marcada para daqui a pouco.
@@ -309,6 +316,7 @@ enum Msg {
     Fonte_(Fonte),
     Propriedades,
     Atualizar,
+    Opiniao(opiniao::Msg),
     IrPara,
     Linha(String),
     IrParaLinha,
@@ -356,6 +364,8 @@ enum Msg {
     /// Mostra (ou esconde) os bytes da aba em hexadecimal.
     Hex(bool),
     Proximo,
+    /// Shift+F3: a ocorrência de antes do cursor.
+    Anterior,
     Substituir,
     SubstituirTudo,
     Esc,
@@ -461,7 +471,7 @@ impl Notas {
         }
         let escuro = escuro(prefs.tema);
         let atalho_windows = prefs.atalho;
-        let mut n = Notas { ativa: ativa.min(abas.len() - 1), abas, proximo_id: proximo_id + 1, prefs, escuro, menu: false, busca: None, hex: None, confirmar: None, aviso: None, copia_agendada: false, largura: TAMANHO_JANELA.width, altura: TAMANHO_JANELA.height, menu_cod: None, menu_selecao: false, outras_cod: false, recursos: String::new(), cpu_antes: None, zoom: Default::default(), propriedades: false, estatisticas: Default::default(), erro_json: Default::default(), contagem_selecao: Default::default(), ir_para: None, foco: 0, ocultos: Default::default(), suspeitas: Default::default(), postits: Vec::new(), painel_postits: false, inicio_sistema: arquivo::inicia_com_sistema(), atalho_postit: if cfg!(windows) { atalho_windows } else { cfg!(target_os = "linux") && arquivo::tem_atalho_postit() }, fechadas: Vec::new() };
+        let mut n = Notas { ativa: ativa.min(abas.len() - 1), abas, proximo_id: proximo_id + 1, prefs, escuro, menu: false, busca: None, hex: None, confirmar: None, opiniao: None, aviso: None, copia_agendada: false, largura: TAMANHO_JANELA.width, altura: TAMANHO_JANELA.height, menu_cod: None, menu_selecao: false, outras_cod: false, recursos: String::new(), cpu_antes: None, zoom: Default::default(), propriedades: false, estatisticas: Default::default(), erro_json: Default::default(), contagem_selecao: Default::default(), ir_para: None, foco: 0, ocultos: Default::default(), suspeitas: Default::default(), postits: Vec::new(), painel_postits: false, inicio_sistema: arquivo::inicia_com_sistema(), atalho_postit: if cfg!(windows) { atalho_windows } else { cfg!(target_os = "linux") && arquivo::tem_atalho_postit() }, fechadas: Vec::new() };
         n.postits = arquivo::ler_postits().into_iter().map(|(PostItSalvo { id, cor, aberto, fixo, posicao, excluido }, texto)| PostIt { id, conteudo: Content::with_text(&texto), cor: cor % CORES_POSTIT.len(), aberto: aberto && !excluido, fixo, posicao, excluido, confirmar: false, gravado: 0 }).collect();
         n.carregar(n.ativa);
         n
@@ -940,11 +950,23 @@ impl Notas {
             return;
         }
         // Log crescendo: lê só o pedaço novo e põe no fim, sem perguntar e sem reler o arquivo todo.
-        if let Some(novo) = acrescimo(&p, aba.tamanho, aba.cod, c.line(c.line_count()).unwrap_or_default()) {
-            let (linha, coluna) = c.cursor();
-            let no_fim = linha == c.line_count();
-            c.set_cursor(usize::MAX, usize::MAX);
-            c.insert(&novo.replace("\r\n", "\n"));
+        let (linha, coluna) = c.cursor();
+        let no_fim = linha == c.line_count();
+        c.set_cursor(usize::MAX, usize::MAX);
+        // Antes do primeiro quadro o editor não existe e o cursor não anda: relê.
+        let montado = c.cursor() != (1, 1);
+        let cauda = cauda(c);
+        if let Some((novo, falta_quebra)) = montado.then(|| acrescimo(&p, aba.tamanho, aba.cod, &cauda)).flatten() {
+            // Pedaço e fim só com letras comuns: a lista de palavras suspeitas segue a mesma, sem varrer o texto todo.
+            let comum = |t: &str| !t.chars().any(alfabeto::vale_procurar);
+            let chave = (aba.id, c.version());
+            let suspeitas = self.suspeitas.take().filter(|(k, _)| *k == chave && comum(&novo) && comum(&cauda));
+            let texto = novo.replace("\r\n", "\n");
+            if falta_quebra {
+                c.insert(&format!("\n{}", texto.strip_suffix('\n').unwrap_or(&texto)));
+            } else {
+                c.insert(&texto);
+            }
             if no_fim {
                 c.set_cursor(usize::MAX, usize::MAX);
             } else {
@@ -953,10 +975,12 @@ impl Notas {
             aba.salvo = Some(c.version());
             aba.tamanho += novo.len() as u64;
             aba.modificado = agora;
+            let chave = (aba.id, c.version());
             self.esquecer_contagens();
+            self.suspeitas.replace(suspeitas.map(|(_, v)| (chave, v)));
             return;
         }
-        let (linha, cod) = (c.cursor().0, aba.cod);
+        let cod = aba.cod;
         self.reabrir(Some(cod));
         // Não releu (cresceu demais, sem permissão): o aviso de erro fica e o rodapé oferece recarregar.
         let aba = &mut self.abas[self.ativa];
@@ -966,6 +990,15 @@ impl Notas {
         }
         self.conteudo().go_to_line(linha);
         self.aviso = Some("Recarregado: o arquivo mudou no disco".into());
+    }
+
+    /// Na décima abertura, uma vez só, o app pergunta como está sendo usar.
+    fn contar_abertura(&mut self) {
+        let mut perguntar = false;
+        self.mudar_prefs(|p| perguntar = opiniao::ao_abrir(&mut p.aberturas));
+        if perguntar {
+            self.opiniao = Some(Default::default());
+        }
     }
 
     fn mudar_prefs(&mut self, f: impl FnOnce(&mut Preferencias)) {
@@ -990,10 +1023,23 @@ fn lembrar<T: Clone, K: PartialEq>(cache: &Lembrado<T, K>, chave: K, calcular: i
     }
 }
 
-/// Abre um link ou uma pasta com o programa padrão do sistema.
-fn abrir_no_sistema(alvo: impl AsRef<std::ffi::OsStr>) -> std::io::Result<std::process::Child> {
-    let programa = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    std::process::Command::new(programa).arg(alvo).spawn()
+/// Abre um link (http, mailto) ou uma pasta com o programa padrão do sistema.
+#[cfg(not(windows))]
+fn abrir_no_sistema(alvo: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
+    let programa = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    std::process::Command::new(programa).arg(alvo).spawn().map(drop)
+}
+
+/// Pela API do Windows, que recebe o endereço inteiro e diz se falhou; o `explorer` tem sintaxe própria (vírgulas, `/opção`) e não avisa.
+#[cfg(windows)]
+fn abrir_no_sistema(alvo: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let alvo: Vec<u16> = alvo.as_ref().encode_wide().chain([0]).collect();
+    // SAFETY: texto terminado em zero; os outros ponteiros podem ser nulos. O winit já iniciou o COM nesta thread.
+    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), std::ptr::null(), alvo.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    // Até 32 é erro (documentação do ShellExecuteW).
+    if r as isize > 32 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
 /// Acima disto o arquivo não abre: o texto ocupa várias vezes o tamanho na memória, e um log de
@@ -1070,19 +1116,20 @@ fn trocar_palavras(linha: &str, termo: &str, novo: &str, maiusculas: bool) -> (S
 /// A seleção é uma ocorrência de `termo` como palavra inteira (o "Substituir" troca ela).
 fn selecao_eh_palavra(c: &Content, termo: &str, maiusculas: bool) -> bool {
     let Some(sel) = c.selection() else { return false };
-    let (linha, fim) = c.cursor();
+    let (linha, cursor) = c.cursor();
     let Some(texto) = c.line(linha) else { return false };
     let n = sel.chars().count();
-    // O cursor fica no fim da seleção que o "Próximo" fez; a coluna conta letras, a partir de 1.
-    let Some(ini) = (fim - 1).checked_sub(n) else { return false };
-    let byte = texto.char_indices().nth(ini).map_or(texto.len(), |(b, _)| b);
-    achar_palavra(&texto, termo, byte, maiusculas).is_some_and(|(a, z)| a == byte && texto[a..z] == sel)
+    // O cursor fica no fim da seleção que o "Próximo" fez e no começo da que o "Anterior" fez; a coluna conta letras, a partir de 1.
+    [(cursor - 1).checked_sub(n), Some(cursor - 1)].into_iter().flatten().any(|ini| {
+        let byte = texto.char_indices().nth(ini).map_or(texto.len(), |(b, _)| b);
+        achar_palavra(&texto, termo, byte, maiusculas).is_some_and(|(a, z)| a == byte && texto[a..z] == sel)
+    })
 }
 
-/// Seleciona a próxima palavra inteira `termo` depois do cursor (volta ao começo no fim).
-fn achar_palavra_proxima(c: &Content, termo: &str, maiusculas: bool) -> bool {
+/// Seleciona a próxima palavra inteira `termo` depois do cursor, ou a `anterior` (dá a volta no texto).
+fn achar_palavra_inteira(c: &Content, termo: &str, maiusculas: bool, anterior: bool) -> bool {
     let mut primeira = None;
-    while c.find_next(termo, maiusculas) {
+    while if anterior { c.find_previous(termo, maiusculas) } else { c.find_next(termo, maiusculas) } {
         if selecao_eh_palavra(c, termo, maiusculas) {
             return true;
         }
@@ -1097,34 +1144,54 @@ fn achar_palavra_proxima(c: &Content, termo: &str, maiusculas: bool) -> bool {
     false
 }
 
-/// O texto que entrou no fim do arquivo desde `lido` bytes, se ele só cresceu (log). `None` se
-/// encolheu, foi reescrito (o fim antigo não bate com `ultima`, a última linha da aba) ou não é UTF-8:
+/// O fim do texto na tela: a última linha com algo escrito e as vazias depois dela.
+fn cauda(c: &Content) -> String {
+    let mut vazias = String::new();
+    for l in (1..=c.line_count()).rev() {
+        match c.line(l) {
+            Some(t) if !t.is_empty() => return t + &vazias,
+            _ => vazias.push('\n'),
+        }
+    }
+    vazias
+}
+
+/// O texto que entrou no fim do arquivo desde `lido` bytes, se ele só cresceu (log), e se falta a
+/// quebra antes dele: o editor guarda "a\n" como uma linha só, com a quebra escondida nela. `None` se
+/// encolheu, foi reescrito (o fim antigo não bate com a `cauda` da aba) ou não é UTF-8:
 /// aí relê tudo. Uma letra cortada no meio pelo outro programa fica para a próxima vez.
-fn acrescimo(p: &std::path::Path, lido: u64, cod: Cod, ultima: String) -> Option<String> {
+fn acrescimo(p: &std::path::Path, lido: u64, cod: Cod, cauda: &str) -> Option<(String, bool)> {
     use std::io::{Read, Seek, SeekFrom};
-    if !matches!(cod, Cod::Utf8 | Cod::Utf8Bom) || lido == 0 {
+    if !matches!(cod, Cod::Utf8 | Cod::Utf8Bom) || lido == 0 || cauda.trim_matches('\n').is_empty() {
         return None;
     }
     let total = tamanho_em(p);
     if total <= lido || total - lido > MAIOR_ARQUIVO {
         return None;
     }
-    // Confere o fim antigo: a última linha, ou a quebra se ela está vazia.
-    let fim_antigo = if ultima.is_empty() { b"\n".to_vec() } else { ultima.into_bytes() };
-    let k = (fim_antigo.len() as u64).min(lido);
+    // Espaço para cada quebra ser "\r\n" e mais uma no fim.
+    let k = (cauda.len() as u64 + cauda.matches('\n').count() as u64 + 2).min(lido);
     let mut f = std::fs::File::open(p).ok()?;
     f.seek(SeekFrom::Start(lido - k)).ok()?;
     let mut bytes = Vec::new();
     f.take(total - lido + k).read_to_end(&mut bytes).ok()?;
-    if !fim_antigo.ends_with(&bytes[..k as usize]) {
+    let (antigo, novo) = bytes.split_at(k as usize);
+    // O corte pode cair no meio de uma letra: só o fim importa.
+    let crlf = antigo.ends_with(b"\r\n");
+    let antigo = String::from_utf8_lossy(antigo).replace("\r\n", "\n");
+    let sem_quebra = antigo.strip_suffix('\n').is_some_and(|a| a.ends_with(cauda));
+    if !sem_quebra && !antigo.ends_with(cauda) {
         return None;
     }
-    let novo = &bytes[k as usize..];
-    match std::str::from_utf8(novo) {
-        Ok(t) => Some(t.to_owned()),
-        Err(e) if e.error_len().is_none() => Some(std::str::from_utf8(&novo[..e.valid_up_to()]).ok()?.to_owned()),
-        Err(_) => None,
-    }
+    let novo = match std::str::from_utf8(novo) {
+        Ok(t) => t,
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&novo[..e.valid_up_to()]).ok()?,
+        Err(_) => return None,
+    };
+    // Relê a linha ainda pela metade (a quebra escondida iria parar depois dela) e a quebra diferente
+    // da última (o editor repete a dela): o texto da aba tem de ficar igual ao do disco.
+    let mesma_quebra = novo.matches("\r\n").count() == if crlf { novo.matches('\n').count() } else { 0 };
+    (mesma_quebra && (!sem_quebra || novo.ends_with('\n'))).then(|| (novo.to_owned(), sem_quebra))
 }
 
 fn tamanho_em(p: &std::path::Path) -> u64 {
@@ -1212,6 +1279,7 @@ const ICONE_MENOS_ZOOM: &str = r#"<circle cx="11" cy="11" r="7"/><path d="M21 21
 const ICONE_MAIS_ZOOM: &str = r#"<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3M8 11h6M11 8v6"/>"#;
 const ICONE_INFO: &str = r#"<circle cx="12" cy="12" r="9"/><path d="M12 16v-5M12 8h.01"/>"#;
 const ICONE_SETA: &str = r#"<path d="M6 9l6 6 6-6"/>"#;
+const ICONE_ACIMA: &str = r#"<path d="M6 15l6-6 6 6"/>"#;
 const ICONE_LINK: &str = r#"<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>"#;
 const ICONE_TABELA: &str = r#"<rect x="4" y="5" width="16" height="14" rx="2"/><path d="M4 10h16M4 14.5h16M10 5v14"/>"#;
 const ICONE_TAREFA: &str = r#"<rect x="4" y="4" width="16" height="16" rx="4"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/>"#;
@@ -1554,8 +1622,9 @@ impl Notas {
             st
         });
         let fechar = button(container(traco(ICONE_X, 13.0, c.mudo)).center()).on_press(Msg::Esc).width(28.0).height(28.0).padding(0.0).style(plano(c, false));
+        let passo = |icone, dica, m| tooltip(button(container(traco(icone, 14.0, c.texto)).center()).on_press(m).width(28.0).height(28.0).padding(0.0).style(plano(c, false)), dica, TooltipPosition::Bottom);
         let painel = container(
-            column![row![campo(c, "Localizar", &b.termo, Msg::Termo, Some(self.foco)), tooltip(aa, "Diferenciar maiúsculas", TooltipPosition::Bottom), tooltip(ab, "Palavra inteira", TooltipPosition::Bottom), botao("Próximo", Msg::Proximo), fechar].spacing(6).align(Align::Center)]
+            column![row![campo(c, "Localizar", &b.termo, Msg::Termo, Some(self.foco)), tooltip(aa, "Diferenciar maiúsculas", TooltipPosition::Bottom), tooltip(ab, "Palavra inteira", TooltipPosition::Bottom), passo(ICONE_ACIMA, "Anterior (Shift+F3)", Msg::Anterior), passo(ICONE_SETA, "Próximo (F3 ou Enter)", Msg::Proximo), fechar].spacing(6).align(Align::Center)]
                 .push_maybe(b.trocar.then(|| row![campo(c, "Substituir por", &b.troca, Msg::Troca, None), botao("Substituir", Msg::Substituir), botao("Tudo", Msg::SubstituirTudo), Space::new(28.0, 0.0)].spacing(6).align(Align::Center)))
                 .spacing(6),
         )
@@ -1795,6 +1864,7 @@ impl Notas {
                 item("Propriedades do arquivo", "Alt+Enter", Some(Msg::Propriedades)),
                 item("Tela cheia", "F11", Some(Msg::TelaCheia)),
                 item("Procurar atualizações", concat!("versão ", env!("CARGO_PKG_VERSION")), Some(Msg::Atualizar)),
+                item("Enviar opinião…", "", Some(Msg::Opiniao(opiniao::Msg::Abrir))),
                 item("Sair", "Ctrl+Q", Some(Msg::Sair)),
                 separador(),
                 tipo,
@@ -2161,6 +2231,27 @@ impl App for Notas {
                     let _ = abrir_no_sistema("https://github.com/feather-works/feathernotes/releases/latest");
                 }
             }
+            Msg::Opiniao(opiniao::Msg::Abrir) => {
+                self.menu = false;
+                self.opiniao = Some(Default::default());
+                self.foco += 1;
+            }
+            Msg::Opiniao(m) => {
+                let Some(o) = &mut self.opiniao else { return Task::none() };
+                match o.atualizar(m) {
+                    opiniao::Acao::Nada => {}
+                    // A janela fica aberta: sem programa de e-mail o sistema não avisa, e o texto ainda dá para copiar.
+                    opiniao::Acao::Abrir(url) => o.recado = Some(match abrir_no_sistema(&url) {
+                        Ok(()) => "Rascunho aberto. Se nada apareceu, use “Copiar texto”.".into(),
+                        Err(e) => format!("Não abriu: {e}. Use “Copiar texto”."),
+                    }),
+                    opiniao::Acao::Copiar(t) => {
+                        o.recado = Some(format!("Texto copiado. O endereço é {}.", opiniao::CONTATO));
+                        return Task::write_clipboard(t);
+                    }
+                    opiniao::Acao::Fechar => return self.update(Msg::Esc),
+                }
+            }
             Msg::Propriedades => {
                 self.menu = false;
                 self.propriedades = !self.propriedades;
@@ -2357,7 +2448,7 @@ impl App for Notas {
                     b.palavra = !b.palavra;
                 }
             }
-            Msg::Proximo | Msg::Substituir | Msg::SubstituirTudo => {
+            Msg::Proximo | Msg::Anterior | Msg::Substituir | Msg::SubstituirTudo => {
                 let Some(b) = &self.busca else { return Task::none() };
                 if b.termo.is_empty() {
                     return Task::none();
@@ -2380,9 +2471,9 @@ impl App for Notas {
                                 if selecao_eh_palavra(c, &b.termo, b.maiusculas) {
                                     c.insert(&b.troca);
                                 }
-                                usize::from(achar_palavra_proxima(c, &b.termo, b.maiusculas))
+                                usize::from(achar_palavra_inteira(c, &b.termo, b.maiusculas, false))
                             }
-                            _ => usize::from(achar_palavra_proxima(c, &b.termo, b.maiusculas)),
+                            _ => usize::from(achar_palavra_inteira(c, &b.termo, b.maiusculas, matches!(msg, Msg::Anterior))),
                         };
                         match (msg, n) {
                             (_, 0) => Some("Não encontrado".into()),
@@ -2397,6 +2488,7 @@ impl App for Notas {
                         n => format!("{n} substituições"),
                     }),
                     Msg::Substituir => (!c.replace_next(&b.termo, &b.troca, b.maiusculas)).then(|| "Não encontrado".into()),
+                    Msg::Anterior => (!c.find_previous(&b.termo, b.maiusculas)).then(|| "Não encontrado".into()),
                     _ => (!c.find_next(&b.termo, b.maiusculas)).then(|| "Não encontrado".into()),
                 };
                 let mudou = c.version() != antes;
@@ -2407,7 +2499,7 @@ impl App for Notas {
             Msg::Esc => {
                 // Janela estreita: o painel por cima do editor também fecha com Esc.
                 let painel = self.compacta() && (self.propriedades || self.painel_postits);
-                if self.confirmar.take().is_none() && !std::mem::take(&mut self.menu) && self.menu_cod.take().is_none() && !std::mem::take(&mut self.menu_selecao) && self.ir_para.take().is_none() && self.busca.take().is_none() && painel {
+                if self.opiniao.take().is_none() && self.confirmar.take().is_none() && !std::mem::take(&mut self.menu) && self.menu_cod.take().is_none() && !std::mem::take(&mut self.menu_selecao) && self.ir_para.take().is_none() && self.busca.take().is_none() && painel {
                     (self.propriedades, self.painel_postits) = (false, false);
                 }
                 self.foco += 1;
@@ -2608,6 +2700,7 @@ impl App for Notas {
             Key::Named(NamedKey::Enter) if modifiers.alt_key() => return Some(Msg::Propriedades),
             Key::Named(NamedKey::Escape) => return Some(Msg::Esc),
             Key::Named(NamedKey::F11) => return Some(Msg::TelaCheia),
+            Key::Named(NamedKey::F3) => return Some(if self.busca.is_none() { Msg::Localizar(false) } else if modifiers.shift_key() { Msg::Anterior } else { Msg::Proximo }),
             Key::Named(NamedKey::F5) => return Some(Msg::DataHora),
             _ => {}
         }
@@ -2723,6 +2816,9 @@ impl App for Notas {
         if let Some(id) = self.confirmar {
             camadas = camadas.push(self.confirmacao(c, id));
         }
+        if let Some(o) = &self.opiniao {
+            camadas = camadas.push(o.view(c, Size::new(self.largura, self.altura), self.foco));
+        }
         if !self.prefs.configurado {
             camadas = camadas.push(self.boas_vindas(c));
         }
@@ -2743,6 +2839,129 @@ mod testes {
         assert_eq!(trocar_palavras("id, idade, (id)", "id", "x", false), ("x, idade, (x)".into(), 2));
     }
 
+    /// F3 e Shift+F3 vão e voltam pelas ocorrências, também só as inteiras.
+    #[test]
+    fn localizar_vai_e_volta() {
+        let mut n = Notas::novo();
+        for (palavra, volta) in [(false, vec![3, 2, 1, 4]), (true, vec![3, 1, 4, 3])] {
+            n.abas[n.ativa].conteudo = Some(Content::with_text("id\nwidth\nid\nid"));
+            // O editor só existe depois do primeiro quadro.
+            capture(&n.view(), TAMANHO_JANELA, 1.0, &n.theme(), &mut Renderer::new(), None);
+            n.conteudo().set_cursor(4, 1);
+            n.busca = Some(Busca { termo: "id".into(), palavra, ..Default::default() });
+            let linhas: Vec<usize> = (0..4).map(|_| { let _ = n.update(Msg::Anterior); n.conteudo().cursor().0 }).collect();
+            assert_eq!(linhas, volta, "palavra inteira: {palavra}");
+            assert_eq!(n.conteudo().selection().as_deref(), Some("id"));
+        }
+        n.conteudo().set_cursor(1, 1);
+        let _ = n.update(Msg::Proximo);
+        let _ = n.update(Msg::Proximo);
+        assert_eq!(n.conteudo().cursor().0, 3);
+        let _ = n.update(Msg::Anterior);
+        assert_eq!(n.conteudo().cursor().0, 1);
+    }
+
+    /// O log que cresce mantém a lista de palavras suspeitas certa: a de antes fica, a nova entra.
+    #[test]
+    fn log_ao_vivo_guarda_as_suspeitas() {
+        let pasta = std::env::temp_dir().join(format!("feathernotes-vivo-{}", std::process::id()));
+        std::fs::create_dir_all(&pasta).unwrap();
+        let arq = pasta.join("a.log");
+        std::fs::write(&arq, "https://pаypal.com\nfim").unwrap();
+        let mut n = Notas::novo();
+        let _ = n.update(Msg::Abertos(vec![arq.clone()]));
+        capture(&n.view(), TAMANHO_JANELA, 1.0, &n.theme(), &mut Renderer::new(), None);
+        let mut ver = |mais: &str| {
+            std::thread::sleep(Duration::from_millis(20));
+            std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(&arq).unwrap(), mais.as_bytes()).unwrap();
+            let _ = n.suspeitas();
+            let _ = n.update(Msg::Disco);
+            assert!(n.conteudo().text().ends_with(mais));
+            // Guardada para a versão nova: não vai varrer de novo.
+            let guardada = n.suspeitas.borrow().as_ref().is_some_and(|(k, _)| *k == n.chave());
+            (guardada, Notas::palavras_suspeitas(&n.suspeitas()))
+        };
+        assert_eq!(ver(" da linha\nok\n"), (true, vec!["pаypal".to_string()]));
+        assert_eq!(ver("gοogle.com\nа"), (false, vec!["pаypal".to_string(), "gοogle".into()]));
+        // A última linha tinha um "а" cirílico sozinho: colado ao resto, vira suspeito.
+        assert_eq!(ver("pple"), (false, vec!["pаypal".to_string(), "gοogle".into(), "аpple".into()]));
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    /// Na décima abertura a janela da opinião aparece, desenha (também na janela mínima) e o Esc fecha.
+    #[test]
+    fn opiniao_aparece_uma_vez() {
+        let mut n = Notas::novo();
+        n.prefs.configurado = true;
+        let vezes: Vec<usize> = (1..30).filter(|_| { n.contar_abertura(); n.opiniao.take().is_some() }).collect();
+        assert_eq!(vezes, vec![10]);
+        assert_eq!(arquivo::ler_preferencias().aberturas, 29);
+        let _ = n.update(Msg::Opiniao(opiniao::Msg::Abrir));
+        let _ = n.update(Msg::Opiniao(opiniao::Msg::Nota(2)));
+        let _ = n.update(Msg::Opiniao(opiniao::Msg::Copiar));
+        assert!(n.opiniao.as_ref().unwrap().recado.as_ref().unwrap().contains("copiado"));
+        for (nome, tam, escuro) in [("grande", TAMANHO_JANELA, false), ("escuro", TAMANHO_JANELA, true), ("minima", Size::new(420.0, 260.0), false)] {
+            (n.largura, n.altura, n.escuro) = (tam.width, tam.height, escuro);
+            let png = capture(&n.view(), tam, 1.0, &n.theme(), &mut Renderer::new(), None);
+            assert!(png.len() > 5_000);
+            if let Some(d) = std::env::var_os("FEATHERNOTES_CAPTURAR") {
+                std::fs::write(PathBuf::from(&d).join(format!("opiniao-{nome}.png")), png).unwrap();
+            }
+        }
+        // O que se digita vai para a janela, não para a nota atrás dela.
+        let nota = n.conteudo().text();
+        let (mut r, mut estados, mut msgs) = (Renderer::new(), States::default(), Vec::new());
+        for letra in ["o", "i"] {
+            let tela = n.view();
+            r.begin(TAMANHO_JANELA, 1.0, Color::TRANSPARENT);
+            let no = layout(&tela, TAMANHO_JANELA, &mut r, &estados, &n.theme());
+            draw(&tela, &no, &mut r, &estados, &n.theme(), None, false);
+            let ev = Event::Key { key: Key::Character(letra.into()), text: Some(letra.into()), modifiers: Modifiers::empty(), pressed: true };
+            dispatch(&tela, &no, &ev, &mut EventCx { renderer: &mut r, states: &mut estados, cursor: None, messages: &mut msgs, window: &mut Vec::new(), redraw: false, clipboard: &mut MemoryClipboard::default() });
+        }
+        assert_eq!(n.conteudo().text(), nota);
+        let opiniao::Acao::Copiar(t) = n.opiniao.as_mut().unwrap().atualizar(opiniao::Msg::Copiar) else { panic!() };
+        assert!(t.starts_with("[FeatherNotes] Uso: Bom\n\noi\n"), "{t}");
+        let _ = n.update(Msg::Esc);
+        assert!(n.opiniao.is_none());
+    }
+
+    /// O log comum termina em quebra: o pedaço novo entra sem reler o arquivo, e o texto da aba segue
+    /// igual ao do disco (também com linhas vazias no fim e linha pela metade, que relê).
+    #[test]
+    fn log_que_termina_em_quebra_nao_e_relido() {
+        let pasta = std::env::temp_dir().join(format!("feathernotes-quebra-{}", std::process::id()));
+        std::fs::create_dir_all(&pasta).unwrap();
+        for quebra in ["\n", "\r\n"] {
+            for (inicio, pedacos, relidos) in [
+                ("um\ndois\n", ["novo\n", "a\nb\n", "\n", "fim\n"], 0),
+                ("um\n\n\n", ["novo\n", "\n\n", "a\n", "b\n"], 0),
+                ("um\ndois\n", ["met", "ade\n", "c\n", "d\n"], 1),
+            ] {
+                let com = |t: &str| t.replace('\n', quebra);
+                let arq = pasta.join("a.log");
+                std::fs::write(&arq, com(inicio)).unwrap();
+                let mut n = Notas::novo();
+                let _ = n.update(Msg::Abertos(vec![arq.clone()]));
+                let mut zeros = 0;
+                for pedaco in pedacos {
+                    capture(&n.view(), TAMANHO_JANELA, 1.0, &n.theme(), &mut Renderer::new(), None);
+                    std::thread::sleep(Duration::from_millis(20));
+                    std::io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(&arq).unwrap(), com(pedaco).as_bytes()).unwrap();
+                    let _ = n.update(Msg::Disco);
+                    assert_eq!(n.conteudo().text(), std::fs::read_to_string(&arq).unwrap());
+                    assert!(!n.abas[n.ativa].alterada());
+                    // Relido, o texto volta à versão 0.
+                    zeros += usize::from(n.conteudo().version() == 0);
+                }
+                // No CRLF a quebra que completa a linha pela metade também relê.
+                let relidos = if quebra == "\r\n" { relidos * 2 } else { relidos };
+                assert_eq!(zeros, relidos, "{inicio:?} {pedacos:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
     #[test]
     fn log_crescendo() {
         let pasta = std::env::temp_dir().join(format!("feathernotes-log-{}", std::process::id()));
@@ -2751,12 +2970,17 @@ mod testes {
         std::fs::write(&arq, "um\ndois").unwrap();
         // Só cresceu: vem o pedaço novo; a letra cortada no meio (é = 2 bytes) fica para depois.
         std::fs::write(&arq, b"um\ndois\ntr\xc3").unwrap();
-        assert_eq!(acrescimo(&arq, 7, Cod::Utf8, "dois".into()).as_deref(), Some("\ntr"));
+        assert_eq!(acrescimo(&arq, 7, Cod::Utf8, "dois"), Some(("\ntr".into(), false)));
         // Reescrito com outro começo: relê tudo.
         std::fs::write(&arq, "xx\nzzzz\ntrês").unwrap();
-        assert_eq!(acrescimo(&arq, 7, Cod::Utf8, "dois".into()), None);
+        assert_eq!(acrescimo(&arq, 7, Cod::Utf8, "dois"), None);
+        // A quebra escondida na última linha da aba; com a linha nova pela metade, relê.
+        std::fs::write(&arq, "um\r\ndois\r\ntrês\r\n").unwrap();
+        assert_eq!(acrescimo(&arq, 10, Cod::Utf8, "dois"), Some(("três\r\n".into(), true)));
+        std::fs::write(&arq, "um\ndois\ntrê").unwrap();
+        assert_eq!(acrescimo(&arq, 8, Cod::Utf8, "dois"), None);
         // Encolheu, ou outra codificação: relê tudo.
-        assert_eq!(acrescimo(&arq, 100, Cod::Utf8, "dois".into()), None);
+        assert_eq!(acrescimo(&arq, 100, Cod::Utf8, "dois"), None);
         let _ = std::fs::remove_dir_all(&pasta);
     }
 
@@ -3154,6 +3378,28 @@ mod testes {
             t("só view()", &mut || { let _ = n.view(); });
             t("tecla + quadro", &mut || { n.conteudo().insert("x"); let _ = n.update(Msg::Mudou); capture(&n.view(), tam, 1.0, &n.theme(), &mut r, None); });
             t("tecla + view()", &mut || { n.conteudo().insert("x"); let _ = n.update(Msg::Mudou); let _ = n.view(); });
+            {
+                // O log ao vivo: outro programa escreve no fim, com a aba sem alterações.
+                let vivo = pasta.join(format!("{nome}-vivo.log"));
+                std::fs::write(&vivo, &texto).unwrap();
+                let mut n = Notas::novo();
+                n.prefs.configurado = true;
+                let _ = n.update(Msg::Abertos(vec![vivo.clone()]));
+                capture(&n.view(), tam, 1.0, &n.theme(), &mut r, None);
+                let mut f = std::fs::OpenOptions::new().append(true).open(&vivo).unwrap();
+                let mut tempos: Vec<f64> = (0..9).map(|i| {
+                    capture(&n.view(), tam, 1.0, &n.theme(), &mut r, None);
+                    std::thread::sleep(Duration::from_millis(20));
+                    std::io::Write::write_all(&mut f, format!("linha nova {i}\n").as_bytes()).unwrap();
+                    let inicio = std::time::Instant::now();
+                    let _ = n.update(Msg::Disco);
+                    let _ = n.view();
+                    inicio.elapsed().as_secs_f64() * 1e3
+                }).collect();
+                assert!(n.conteudo().text().ends_with("linha nova 8\n"));
+                tempos.sort_by(f64::total_cmp);
+                println!("{nome} ({mb:.1} MB) log cresceu + view() (mediana de 9): {:.2} ms", tempos[4]);
+            }
             t("ir para o fim (Ctrl+End) + quadro", &mut || { n.conteudo().go_to_line(linhas); capture(&n.view(), tam, 1.0, &n.theme(), &mut r, None); });
             n.conteudo().go_to_line(1);
             n.busca = Some(Busca { termo: "servico[".to_string() + &(linhas - 5).to_string(), troca: String::new(), maiusculas: false, trocar: true, ..Default::default() });

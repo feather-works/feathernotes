@@ -219,14 +219,19 @@ pub struct Preferencias {
     pub configurado: bool,
     /// Windows: o Win+Alt+N do post-it ligado (no GNOME quem guarda é o próprio gsettings).
     pub atalho: bool,
+    /// Quantas vezes abriu limpo: na décima pergunta a opinião, uma vez só.
+    pub aberturas: u32,
 }
 
 fn arquivo_preferencias() -> PathBuf {
+    if cfg!(test) {
+        return pasta_dados().join("preferencias");
+    }
     dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("feathernotes").join("preferencias")
 }
 
 pub fn ler_preferencias() -> Preferencias {
-    let mut p = Preferencias { tema: Tema::Automatico, fonte: Fonte::Mono, tamanho: 15.0, quebra: true, invisiveis: false, configurado: false, atalho: false };
+    let mut p = Preferencias { tema: Tema::Automatico, fonte: Fonte::Mono, tamanho: 15.0, quebra: true, invisiveis: false, configurado: false, atalho: false, aberturas: 0 };
     for l in std::fs::read_to_string(arquivo_preferencias()).unwrap_or_default().lines() {
         match l.split_once('=') {
             Some(("tema", "claro")) => p.tema = Tema::Claro,
@@ -236,6 +241,7 @@ pub fn ler_preferencias() -> Preferencias {
             Some(("invisiveis", v)) => p.invisiveis = v == "1",
             Some(("configurado", v)) => p.configurado = v == "1",
             Some(("atalho", v)) => p.atalho = v == "1",
+            Some(("aberturas", v)) => p.aberturas = v.parse().unwrap_or(0),
             Some(("fonte", "sans")) => p.fonte = Fonte::Sans,
             Some(("fonte", "serif")) => p.fonte = Fonte::Serif,
             _ => {}
@@ -257,7 +263,7 @@ pub fn gravar_preferencias(p: &Preferencias) {
     };
     let caminho = arquivo_preferencias();
     let _ = std::fs::create_dir_all(caminho.parent().expect("tem pasta"));
-    let _ = gravar(&caminho, format!("tema={tema}\nfonte={fonte}\ntamanho={}\nquebra={}\ninvisiveis={}\nconfigurado={}\natalho={}\n", p.tamanho, u8::from(p.quebra), u8::from(p.invisiveis), u8::from(p.configurado), u8::from(p.atalho)).as_bytes());
+    let _ = gravar(&caminho, format!("tema={tema}\nfonte={fonte}\ntamanho={}\nquebra={}\ninvisiveis={}\nconfigurado={}\natalho={}\naberturas={}\n", p.tamanho, u8::from(p.quebra), u8::from(p.invisiveis), u8::from(p.configurado), u8::from(p.atalho), p.aberturas).as_bytes());
 }
 
 /// O GNOME guarda o modo escuro em `color-scheme`.
