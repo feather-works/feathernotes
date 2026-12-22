@@ -980,6 +980,8 @@ impl Notas {
             self.suspeitas.replace(suspeitas.map(|(_, v)| (chave, v)));
             return;
         }
+        // Se não der para reler, o texto fica e o cursor também.
+        c.set_cursor(linha, coluna);
         let cod = aba.cod;
         self.reabrir(Some(cod));
         // Não releu (cresceu demais, sem permissão): o aviso de erro fica e o rodapé oferece recarregar.
@@ -2242,6 +2244,7 @@ impl App for Notas {
                     opiniao::Acao::Nada => {}
                     // A janela fica aberta: sem programa de e-mail o sistema não avisa, e o texto ainda dá para copiar.
                     opiniao::Acao::Abrir(url) => o.recado = Some(match abrir_no_sistema(&url) {
+                        Ok(()) if o.nao_coube() => "O texto não coube inteiro no rascunho. Use “Copiar texto” e cole no lugar.".into(),
                         Ok(()) => "Rascunho aberto. Se nada apareceu, use “Copiar texto”.".into(),
                         Err(e) => format!("Não abriu: {e}. Use “Copiar texto”."),
                     }),
@@ -2696,6 +2699,10 @@ impl App for Notas {
                 _ => None,
             };
         };
+        // Por cima de tudo: um atalho não pode mexer na nota de trás.
+        if self.opiniao.is_some() {
+            return (*key == Key::Named(NamedKey::Escape)).then_some(Msg::Esc);
+        }
         match key {
             Key::Named(NamedKey::Enter) if modifiers.alt_key() => return Some(Msg::Propriedades),
             Key::Named(NamedKey::Escape) => return Some(Msg::Esc),
@@ -2924,6 +2931,39 @@ mod testes {
         assert!(t.starts_with("[FeatherNotes] Uso: Bom\n\noi\n"), "{t}");
         let _ = n.update(Msg::Esc);
         assert!(n.opiniao.is_none());
+    }
+
+    /// Com a opinião aberta, os atalhos não mexem na nota de trás (Ctrl+B punha ** nela, Ctrl+W fechava a aba).
+    #[test]
+    fn atalhos_nao_passam_da_opiniao() {
+        let mut n = Notas::novo();
+        let tecla = |n: &Notas, key, modifiers| n.on_event(&Event::Key { key, text: None, modifiers, pressed: true });
+        assert!(tecla(&n, Key::Character("b".into()), Modifiers::CONTROL).is_some());
+        let _ = n.update(Msg::Opiniao(opiniao::Msg::Abrir));
+        for letra in ["b", "w", "k", "s"] {
+            assert!(tecla(&n, Key::Character(letra.into()), Modifiers::CONTROL).is_none(), "Ctrl+{letra}");
+        }
+        assert!(tecla(&n, Key::Named(NamedKey::F5), Modifiers::empty()).is_none());
+        assert!(matches!(tecla(&n, Key::Named(NamedKey::Escape), Modifiers::empty()), Some(Msg::Esc)));
+    }
+
+    /// O arquivo mudou mas não dá para reler (passou do limite): o cursor fica onde a pessoa lia.
+    #[test]
+    fn disco_ilegivel_nao_move_o_cursor() {
+        let pasta = std::env::temp_dir().join(format!("feathernotes-cursor-{}", std::process::id()));
+        std::fs::create_dir_all(&pasta).unwrap();
+        let arq = pasta.join("a.log");
+        std::fs::write(&arq, "um\ndois\ntrês\nquatro\n").unwrap();
+        let mut n = Notas::novo();
+        let _ = n.update(Msg::Abertos(vec![arq.clone()]));
+        capture(&n.view(), TAMANHO_JANELA, 1.0, &n.theme(), &mut Renderer::new(), None);
+        n.conteudo().set_cursor(2, 3);
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::OpenOptions::new().write(true).open(&arq).unwrap().set_len(MAIOR_ARQUIVO + 100).unwrap();
+        let _ = n.update(Msg::Disco);
+        assert!(n.abas[n.ativa].mudou_fora);
+        assert_eq!(n.conteudo().cursor(), (2, 3));
+        let _ = std::fs::remove_dir_all(&pasta);
     }
 
     /// O log comum termina em quebra: o pedaço novo entra sem reler o arquivo, e o texto da aba segue
