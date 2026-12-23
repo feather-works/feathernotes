@@ -704,7 +704,7 @@ impl Notas {
                 vivos.push(linha().into());
             }
             let estado = if p.aberto { "Aberto" } else { "Fechado" };
-            let corpo = row![bolinha(p.cor), column![text(resumo(p)).size(13).color(c.texto), text(estado).size(11).color(c.mudo)].spacing(2)].spacing(10).align(Align::Center);
+            let corpo = row![bolinha(p.cor), column![text(resumo(p)).size(13).color(c.texto), text(estado).size(11).color(c.mudo)].spacing(2), horizontal_space()].spacing(10).align(Align::Center).width(Length::FILL);
             vivos.push(button(corpo).on_press(Msg::AbrirPostIt(p.id)).width(Length::FILL).padding([9u16, 14]).style(plano(c, false)).into());
         }
         let mut lixo: Vec<Element<'_, Msg>> = Vec::new();
@@ -1631,7 +1631,7 @@ impl Notas {
                 .spacing(6),
         )
         .padding(8.0)
-        .width(440.0)
+        .width((self.largura - 44.0).min(440.0))
         .style(flutuante(c, 10.0, 0.16, 6.0, 18.0));
         Some(container(painel).width(Length::FILL).align_x(Align::End).padding(Padding { top: ALTURA_BARRA + 8.0, right: 22.0, ..Padding::ZERO }).into())
     }
@@ -1919,8 +1919,9 @@ impl Notas {
             button(row![text("Detectar automaticamente").size(13).color(c.texto), horizontal_space()].width(Length::FILL)).on_press(Msg::Detectar).width(Length::FILL).padding([6u16, 10]).style(plano(c, false)),
         ];
         let dica = text(if reabrir { "Lê os bytes do arquivo de novo com a codificação escolhida." } else { "O texto continua igual; muda como ele será salvo." }).size(11).color(c.mudo);
-        let altura = (self.altura - ALTURA_BARRA - 160.0).max(160.0);
-        let cartao = container(column![modo, container(dica).padding([0u16, 10]), separador(), if self.outras_cod { container(scrollable(lista)).height(Length::Fixed(altura)) } else { container(lista) }, rodape].spacing(2))
+        // Janela baixa: a lista rola em vez de ser cortada embaixo.
+        let lista = scrollable(lista.push(rodape)).height(Length::Shrink).max_height((self.altura - ALTURA_BARRA - 110.0).max(90.0));
+        let cartao = container(column![modo, container(dica).padding([0u16, 10]), separador(), lista].spacing(2))
             .padding(6.0)
             .width(300.0)
             .style(flutuante(c, 12.0, 0.18, 6.0, 20.0));
@@ -1942,7 +1943,8 @@ impl Notas {
             lista = lista.push(row![text(j.nome()).size(13).color(c.texto), horizontal_space(), pilula(c, "Codificar", false, Msg::Transformar(j, false)), pilula(c, "Decodificar", false, Msg::Transformar(j, true))].spacing(4).align(Align::Center).padding([4u16, 10]));
         }
         let dica = text("Tudo no computador, sem mandar para um site. Ctrl+Z desfaz.").size(11).color(c.mudo);
-        let cartao = container(lista.push(container(dica).padding([4u16, 10]))).padding(10.0).width(340.0).style(flutuante(c, 12.0, 0.18, 6.0, 20.0));
+        // Na janela mínima só cabem os botões.
+        let cartao = container(lista.push_maybe((self.altura >= 290.0).then(|| container(dica).padding([4u16, 10])))).padding(10.0).width(340.0).style(flutuante(c, 12.0, 0.18, 6.0, 20.0));
         stack![mouse_area(Space::new(Length::FILL, Length::FILL)).on_press(Msg::MenuSelecao), container(cartao).width(Length::FILL).height(Length::FILL).align_y(Align::End).padding(Padding { bottom: 36.0, left: 70.0, ..Padding::ZERO })].into()
     }
 
@@ -1965,16 +1967,16 @@ impl Notas {
             linha().into(),
             row![campo("Local", local)].push_maybe(pasta).align(Align::Center).padding(Padding { right: 8.0, ..Padding::ZERO }).into(),
             linha().into(),
-            row![
-                text("Tipo").size(13).color(c.texto),
-                horizontal_space(),
-                pilula(c, "Texto simples", !aba.markdown && !aba.json, Msg::Markdown(false)),
+            // O nome em cima: ao lado, os quatro botões não cabem na largura do painel.
+            column![text("Tipo").size(11).color(c.mudo), row![
+                pilula(c, "Texto", !aba.markdown && !aba.json, Msg::Markdown(false)),
                 pilula(c, "Markdown", aba.markdown, Msg::Markdown(true)),
                 pilula(c, "JSON", aba.json, Msg::Json(true)),
                 pilula(c, "Hex", self.hex_ativo().is_some(), Msg::Hex(true)),
             ]
-            .spacing(4)
-            .align(Align::Center)
+            .spacing(4)]
+            .spacing(6)
+            .width(Length::FILL)
             .padding([10u16, 14])
             .into(),
             linha().into(),
@@ -3336,6 +3338,44 @@ mod testes {
             if let Some(d) = std::env::var_os("FEATHERNOTES_CAPTURAR") {
                 std::fs::write(PathBuf::from(&d).join(format!("json-erro-{escuro}.png")), erro).unwrap();
                 std::fs::write(PathBuf::from(&d).join(format!("json-{escuro}.png")), capture(&n.view(), Size::new(980.0, 680.0), 1.0, &n.theme(), &mut Renderer::new(), None)).unwrap();
+            }
+        }
+    }
+
+    /// Na janela mínima nada sai pelos lados (o que passa da altura rola). `FEATHERNOTES_CAPTURAR=<pasta>` grava as telas.
+    #[test]
+    fn telas_na_janela_minima() {
+        let tam = Size::new(420.0, 260.0);
+        let telas: [(&str, fn(&mut Notas)); 13] = [
+            ("nada", |_| {}),
+            ("menu", |n| n.menu = true),
+            ("busca", |n| n.busca = Some(Busca { termo: "a".into(), trocar: true, ..Default::default() })),
+            ("irpara", |n| n.ir_para = Some("12".into())),
+            ("confirmar", |n| n.confirmar = Some(n.abas[0].id)),
+            ("propriedades", |n| n.propriedades = true),
+            ("postits", |n| { n.painel_postits = true; n.postits.push(PostIt { id: 77, conteudo: Content::with_text("Comprar pão"), cor: 0, aberto: true, fixo: true, posicao: None, excluido: false, confirmar: true, gravado: 0 }) }),
+            ("codificacao", |n| n.menu_cod = Some(false)),
+            ("outras", |n| { n.menu_cod = Some(true); n.outras_cod = true }),
+            ("selecao", |n| { n.conteudo().set_cursor(0, 3); n.menu_selecao = true }),
+            ("inicio", |n| n.prefs.configurado = false),
+            ("json", |n| { let _ = n.update(Msg::Json(true)); n.abas[n.ativa].conteudo = Some(Content::with_text("{\"b\": [1, 2],}")) }),
+            ("markdown", |n| { (n.abas[n.ativa].markdown, n.abas[n.ativa].json) = (true, false); n.aviso = Some("Não encontrado: um termo comprido de propósito".into()) }),
+        ];
+        for (nome, abrir) in telas {
+            let mut n = Notas::novo();
+            n.prefs.configurado = true;
+            (n.largura, n.altura, n.escuro) = (tam.width, tam.height, false);
+            n.abas[n.ativa].conteudo = Some(Content::with_text("Olá mundo\nsegunda linha\n"));
+            abrir(&mut n);
+            let (tela, tema, estados, mut r) = (n.view(), n.theme(), States::default(), Renderer::new());
+            r.begin(tam, 1.0, Color::TRANSPARENT);
+            let no = layout(&tela, tam, &mut r, &estados, &tema);
+            for (_, no) in &pelicano::access_tree(&tela, &no, &mut r, &estados, &tema, "").nodes {
+                let (Some(rotulo), Some(b)) = (no.label(), no.bounds()) else { continue };
+                assert!(b.x0 > -1.0 && b.x1 < f64::from(tam.width) + 1.0, "{nome}: {rotulo:?} em {b:?}");
+            }
+            if let Some(d) = std::env::var_os("FEATHERNOTES_CAPTURAR") {
+                std::fs::write(PathBuf::from(&d).join(format!("minima-{nome}.png")), capture(&tela, tam, 1.0, &tema, &mut Renderer::new(), None)).unwrap();
             }
         }
     }
