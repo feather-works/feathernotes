@@ -1,6 +1,6 @@
 [package]
 name = "feathernotes"
-version = "0.2.1"
+version = "0.2.2"
 description = "Bloco de notas simples da suíte FeatherWorks"
 authors = ["FeatherWorks"]
 edition = "2021"
